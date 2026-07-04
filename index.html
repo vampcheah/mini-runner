@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>Mini Runner</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#000;font-family:system-ui,sans-serif}
+  #hud{position:fixed;top:12px;left:12px;color:#fff;text-shadow:0 1px 3px rgba(0,0,0,.7);font-size:20px;user-select:none;white-space:pre}
+  #msg{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:12px;
+       color:#fff;text-shadow:0 2px 6px rgba(0,0,0,.8);font-size:34px;pointer-events:none;text-align:center;
+       background:rgba(0,0,0,.35)}
+  #msg small{font-size:17px;line-height:1.8}
+</style>
+</head>
+<body>
+<div id="hud"></div>
+<div id="msg"><div>Mini Runner</div><small>加载素材中…</small></div>
+<script type="module">
+import * as THREE from 'three';
+import {FBXLoader} from 'three/addons/loaders/FBXLoader.js';
+import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
+
+const TRACK_LEN = 600, TRACK_W = 12, FINISH = TRACK_LEN - 20;
+const hud = document.getElementById('hud'), msg = document.getElementById('msg');
+
+const MAPS = {
+  1: {name:'⚡ 雷电章鱼跑道', speed:14, sky:0x1c2e1c, fog:[0x1c2e1c, 35, 150], slippery:false, boulder:true},
+  2: {name:'🏔 雪山竞赛',     speed:17, sky:0xbfe0ff, fog:[0xeaf5ff, 40, 190], slippery:true,  boulder:false},
+};
+
+// ---------- 渲染器 ----------
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+document.body.appendChild(renderer.domElement);
+const camera = new THREE.PerspectiveCamera(60, innerWidth/innerHeight, .1, 500);
+addEventListener('resize', () => {
+  camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// ---------- 素材 ----------
+const A = {};   // char, clips, tpl.{tree1,tree2,flag,barrier,wall}
+const load = (loader, url) => new Promise((res, rej) => loader.load(url, res, undefined, rej));
+
+function groundFit(obj, {h, w, sy}) {
+  // 缩放到目标尺寸, 并把模型底面中心归一到原点 —— glb 内部网格可能偏离根节点
+  // (racing kit 的 barrier 偏了 ~10 个单位, 不归一会导致视觉和碰撞错位)
+  let b = new THREE.Box3().setFromObject(obj), s = b.getSize(new THREE.Vector3());
+  const k = h ? h/s.y : w/s.x;
+  obj.scale.setScalar(k);
+  if (sy) obj.scale.y = sy/s.y;                // 单独拉高 (墙)
+  obj.updateMatrixWorld(true);
+  b = new THREE.Box3().setFromObject(obj);
+  const c = b.getCenter(new THREE.Vector3());
+  const pivot = new THREE.Group();
+  pivot.add(obj);
+  obj.position.sub(new THREE.Vector3(c.x, b.min.y, c.z));
+  obj.traverse(m => { if (m.isMesh) m.castShadow = true; });
+  return pivot;
+}
+
+async function loadAssets() {
+  const fbx = new FBXLoader(), glb = new GLTFLoader(), tex = new THREE.TextureLoader();
+  const [ch, runA, jumpA, idleA, skin, t1, t2, fl, ba, wa] = await Promise.all([
+    load(fbx, 'assets/char/characterMedium.fbx'),
+    load(fbx, 'assets/char/run.fbx'), load(fbx, 'assets/char/jump.fbx'), load(fbx, 'assets/char/idle.fbx'),
+    load(tex, 'assets/char/skaterMaleA.png'),
+    load(glb, 'assets/glb/tree_pineTallA.glb'), load(glb, 'assets/glb/tree_pineTallB.glb'),
+    load(glb, 'assets/glb/flagCheckers.glb'), load(glb, 'assets/glb/barrierRed.glb'),
+    load(glb, 'assets/glb/barrierWall.glb'),
+  ]);
+  skin.colorSpace = THREE.SRGBColorSpace;
+  ch.traverse(o => { if (o.isMesh) { o.castShadow = true; o.material = new THREE.MeshLambertMaterial({map:skin}); } });
+  A.char = groundFit(ch, {h:1.8});
+  // fbx 内 animations[0] 是静态 Targeting Pose, 真正动作按名字找
+  const pick = (f, n) => f.animations.find(a => a.name.toLowerCase().includes(n)) || f.animations.at(-1);
+  A.clips = {run: pick(runA, 'run'), jump: pick(jumpA, 'jump'), idle: pick(idleA, 'idle')};
+  A.tpl = {
+    tree1:   groundFit(t1.scene, {h:7}),
+    tree2:   groundFit(t2.scene, {h:8}),
+    flag:    groundFit(fl.scene, {h:3}),
+    barrier: groundFit(ba.scene, {w:3.5}),
+    wall:    groundFit(wa.scene, {w:4.5, sy:2.4}),
+  };
+}
+
+function place(scene, tpl, x, z, ry = 0) {
+  const o = tpl.clone(true);
+  o.position.set(x, 0, z);
+  o.rotation.y = ry;
+  scene.add(o);
+  return o;
+}
+
+// ---------- 贴图 (canvas 瓷砖) ----------
+function tileTex(c1, c2, rx, ry) {
+  const cv = document.createElement('canvas'); cv.width = cv.height = 128;
+  const g = cv.getContext('2d');
+  g.fillStyle = c1; g.fillRect(0, 0, 128, 128);
+  g.fillStyle = c2; g.fillRect(0, 0, 64, 64); g.fillRect(64, 64, 64, 64);
+  const t = new THREE.CanvasTexture(cv);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(rx, ry);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+
+// ---------- 场景搭建 ----------
+let scene, mixer, actions, curAnim, player, charHolder, boulder, bolt, flash, sunTarget, sun;
+let obstacles = [];
+
+function buildScene(id) {
+  const M = MAPS[id];
+  scene = new THREE.Scene();
+  scene.background = new THREE.Color(M.sky);
+  scene.fog = new THREE.Fog(...M.fog);
+  scene.add(new THREE.HemisphereLight(0xffffff, id === 1 ? 0x335533 : 0x8899bb, id === 1 ? .9 : 1.1));
+  sun = new THREE.DirectionalLight(0xffffff, id === 1 ? .8 : 1.2);
+  sun.castShadow = true;
+  Object.assign(sun.shadow.camera, {left:-25, right:25, top:40, bottom:-40});
+  sunTarget = new THREE.Object3D(); scene.add(sunTarget); sun.target = sunTarget;
+  scene.add(sun);
+
+  if (id === 1) {   // 绿瓷砖回廊
+    const floorT = tileTex('#8fce4e', '#6fae3a', TRACK_W/3, TRACK_LEN/3);
+    const wallT  = tileTex('#5a9938', '#4a8630', TRACK_LEN/3, 3);
+    const floor = new THREE.Mesh(new THREE.BoxGeometry(TRACK_W, .5, TRACK_LEN),
+      new THREE.MeshLambertMaterial({map:floorT}));
+    floor.position.set(0, -.25, TRACK_LEN/2); floor.receiveShadow = true; scene.add(floor);
+    for (const sx of [-1, 1]) {
+      const w = new THREE.Mesh(new THREE.BoxGeometry(.5, 8, TRACK_LEN),
+        new THREE.MeshLambertMaterial({map:wallT}));
+      w.position.set(sx * (TRACK_W/2 + .25), 4, TRACK_LEN/2); scene.add(w);
+    }
+    const ceil = new THREE.Mesh(new THREE.BoxGeometry(TRACK_W + 1, .3, TRACK_LEN),
+      new THREE.MeshLambertMaterial({color:0x3a6628}));
+    ceil.position.set(0, 8, TRACK_LEN/2); scene.add(ceil);
+    // 雷电章鱼巨石 (transparent: 贴近镜头时淡出防挡视野)
+    boulder = new THREE.Mesh(new THREE.IcosahedronGeometry(3.4, 1),
+      new THREE.MeshLambertMaterial({color:0xff5522, emissive:0x551500, flatShading:true, transparent:true}));
+    boulder.castShadow = true; boulder.position.set(0, 3.4, -18); scene.add(boulder);
+    flash = new THREE.PointLight(0x99ddff, 0, 40); flash.position.set(0, 6, -14); scene.add(flash);
+    bolt = new THREE.Line(new THREE.BufferGeometry(),
+      new THREE.LineBasicMaterial({color:0xccf2ff, transparent:true, opacity:0}));
+    scene.add(bolt);
+  } else {          // 雪山
+    const snow = new THREE.Mesh(new THREE.PlaneGeometry(300, TRACK_LEN + 200),
+      new THREE.MeshLambertMaterial({color:0xf4f8ff}));
+    snow.rotation.x = -Math.PI/2; snow.position.set(0, -.01, TRACK_LEN/2); snow.receiveShadow = true; scene.add(snow);
+    const piste = new THREE.Mesh(new THREE.PlaneGeometry(TRACK_W, TRACK_LEN),
+      new THREE.MeshLambertMaterial({color:0xe8effa}));
+    piste.rotation.x = -Math.PI/2; piste.position.set(0, 0, TRACK_LEN/2); piste.receiveShadow = true; scene.add(piste);
+    let sd = 7;
+    for (let z = 5; z < TRACK_LEN; z += 9) {          // 路边雪松
+      for (const sx of [-1, 1]) {
+        sd = (sd * 16807) % 2147483647;
+        place(scene, sd & 1 ? A.tpl.tree1 : A.tpl.tree2, sx * (TRACK_W/2 + 2.5 + sd % 5), z + (sd >> 3) % 6);
+      }
+    }
+    place(scene, A.tpl.flag, -TRACK_W/2 - 1, FINISH);
+    place(scene, A.tpl.flag,  TRACK_W/2 + 1, FINISH);
+  }
+
+  // 终点线
+  const fin = new THREE.Mesh(new THREE.BoxGeometry(TRACK_W, .1, 1.5),
+    new THREE.MeshBasicMaterial({color:0xffee00}));
+  fin.position.set(0, .06, FINISH); scene.add(fin);
+
+  // ---------- 障碍 ----------
+  obstacles = [];
+  // 实心障碍: 按每个 mesh 的真实包围盒判碰撞, 和眼睛看到的完全一致
+  const addSolid = (obj) => {
+    obj.updateMatrixWorld(true);
+    const boxes = [];
+    obj.traverse(m => { if (m.isMesh) boxes.push(new THREE.Box3().setFromObject(m)); });
+    obstacles.push({type:'solid', z: obj.position.z, boxes,
+                    front: Math.min(...boxes.map(b => b.min.z))});
+  };
+  const boostMat = new THREE.MeshBasicMaterial({color: id === 1 ? 0x55eeff : 0x99ddff});
+  let seed = id * 1000 + 42;
+  const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff; // ponytail: 固定种子，赛道每局一致
+  for (let z = 35; z < FINISH - 15; z += 13 + rnd() * 8) {
+    const r = rnd(), x = (rnd() - .5) * (TRACK_W - 4);
+    if (r < .30) {                    // 跳过
+      addSolid(place(scene, A.tpl.barrier, x, z));
+    } else if (id === 1 && r < .55) { // 滑铲钻过 (仅地图1)
+      const g = new THREE.Group();
+      const beam = new THREE.Mesh(new THREE.BoxGeometry(TRACK_W, .35, .35),
+        new THREE.MeshLambertMaterial({color:0xffaa00, emissive:0x663300}));
+      beam.position.y = 1.55; g.add(beam);
+      for (const sx of [-1, 1]) {
+        const post = new THREE.Mesh(new THREE.BoxGeometry(.3, 1.75, .3),
+          new THREE.MeshLambertMaterial({color:0x666666}));
+        post.position.set(sx * (TRACK_W/2 - .2), .87, 0); g.add(post);
+      }
+      g.position.z = z; scene.add(g);
+      addSolid(g);
+    } else if (r < .8) {              // 绕开
+      addSolid(place(scene, id === 1 ? A.tpl.wall : A.tpl.tree1, x, z));
+    } else {                          // 加速带
+      const b = new THREE.Mesh(new THREE.BoxGeometry(3, .06, 2.5), boostMat);
+      b.position.set(x, .04, z); scene.add(b);
+      obstacles.push({type:'boost', x, z, w:3});
+    }
+  }
+
+  // ---------- 玩家 ----------
+  player = new THREE.Group();
+  charHolder = new THREE.Group();
+  charHolder.add(A.char);
+  player.add(charHolder);
+  scene.add(player);
+  mixer = new THREE.AnimationMixer(A.char);
+  actions = {run: mixer.clipAction(A.clips.run), jump: mixer.clipAction(A.clips.jump), idle: mixer.clipAction(A.clips.idle)};
+  curAnim = 'run'; actions.run.play();
+}
+
+function setAnim(n) {
+  if (curAnim === n) return;
+  actions[curAnim].fadeOut(.15);
+  actions[n].reset().fadeIn(.15).play();
+  curAnim = n;
+}
+
+// ---------- 状态 & 输入 ----------
+const S = {state:'load', map:1, t:0, z:0, x:0, vx:0, y:0, vy:0, boost:0, jumps:0, slide:0, bz:0, boltT:2};
+const keys = {};
+
+function start(id) {
+  S.state = 'run'; S.map = id;
+  Object.assign(S, {t:0, z:0, x:0, vx:0, y:0, vy:0, boost:0, jumps:0, slide:0, bz:-18, boltT:2});
+  buildScene(id);
+  msg.style.display = 'none';
+}
+function over(text) {
+  S.state = 'over';
+  msg.innerHTML = `<div>${text}</div><small>空格 重试 · M 返回选图</small>`;
+  msg.style.display = 'flex';
+}
+function menu() {
+  S.state = 'menu';
+  msg.innerHTML = `<div>Mini Runner</div>
+    <small>按 <b>1</b> — ${MAPS[1].name}&emsp;|&emsp;按 <b>2</b> — ${MAPS[2].name}<br>
+    ←→ 移动 · 空格 跳跃(二段跳) · ↓ 滑铲</small>`;
+  msg.style.display = 'flex';
+}
+
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code.startsWith('Arrow') || e.code === 'Space') e.preventDefault();
+  if (S.state === 'menu' && (e.code === 'Digit1' || e.code === 'Digit2')) start(+e.code.slice(-1));
+  else if (S.state === 'over') {
+    if (e.code === 'Space') start(S.map);
+    if (e.code === 'KeyM') menu();
+  } else if (S.state === 'run') {
+    if (e.code === 'Space' && S.jumps < 2 && S.slide <= 0) { S.vy = 8.5; S.jumps++; }
+    if (e.code === 'ArrowDown' && S.y <= 0 && S.slide <= 0) S.slide = .6;
+  }
+});
+addEventListener('keyup', e => keys[e.code] = false);
+
+// ---------- 碰撞 ----------
+const PW = .35;   // 玩家半宽
+const _pb = new THREE.Box3();
+function collide() {  // 返回撞到的实心障碍 (或 null), 顺便吃加速带
+  const top = S.slide > 0 ? .7 : 1.8;
+  _pb.min.set(S.x - PW, S.y + .05, S.z - PW);
+  _pb.max.set(S.x + PW, S.y + top, S.z + PW);
+  for (const o of obstacles) {
+    if (Math.abs(o.z - S.z) > 8) continue;
+    if (o.type === 'boost') {
+      if (Math.abs(o.z - S.z) < 1.2 && Math.abs(o.x - S.x) < o.w/2 + .3 && S.y < .5) S.boost = 1.5;
+    } else if (o.boxes.some(b => b.intersectsBox(_pb))) return o;
+  }
+  return null;
+}
+
+// ---------- 主循环 ----------
+const clock = new THREE.Clock();
+function loop() {
+  requestAnimationFrame(loop);
+  const dt = Math.min(clock.getDelta(), .05);
+  if (!scene) return;
+  const M = MAPS[S.map];
+
+  if (S.state === 'run') step(dt);
+  if (S.state === 'run' || S.state === 'over') {
+    mixer.update(dt);
+    // 玩家姿态
+    player.position.set(S.x, S.y, S.z);
+    charHolder.rotation.x = S.slide > 0 ? -1.1 : 0;
+    charHolder.position.z = S.slide > 0 ? -.4 : 0;
+    camFollow(false);
+  }
+  renderer.render(scene, camera);
+}
+
+function step(dt) {
+  const M = MAPS[S.map];
+  S.t += dt;
+  // 横移 (相机朝 +z 看 → 屏幕右 = -x)
+  const mx = (keys.ArrowLeft ? 1 : 0) - (keys.ArrowRight ? 1 : 0);
+  if (M.slippery) { S.vx += (mx * 10 - S.vx) * Math.min(1, 2.5 * dt); }   // 雪地打滑
+  else S.vx = mx * 9;
+  S.x = THREE.MathUtils.clamp(S.x + S.vx * dt, -TRACK_W/2 + .6, TRACK_W/2 - .6);
+  // 跳跃/重力
+  S.vy -= 24 * dt; S.y += S.vy * dt;
+  if (S.y <= 0) { S.y = 0; S.vy = 0; S.jumps = 0; }
+  if (S.slide > 0) S.slide -= dt;
+  // 前进
+  S.boost = Math.max(0, S.boost - dt);
+  S.z += M.speed * (S.boost > 0 ? 1.6 : 1) * dt;
+  const hit = collide();
+  if (hit) { S.z = Math.min(S.z, hit.front - PW - .02); S.boost = 0; }  // 顶在障碍物表面, 绕/跳/铲才能过
+
+  // 巨石追逐 (地图1): 橡皮筋 — 追到 8m 内后缓慢逼近, 靠加速带拉开, 撞障碍就危险
+  if (M.boulder) {
+    const gap = S.z - S.bz;
+    boulder.material.opacity = .25 + .75 * THREE.MathUtils.clamp((gap - 4) / 5, 0, 1);  // 贴脸时半透明
+    const bs = M.speed + (gap > 8 ? 1.2 : .25);
+    S.bz += bs * dt;
+    boulder.position.z = S.bz;
+    boulder.position.x = Math.sin(S.t * .7) * 2;
+    boulder.rotation.x += bs / 3.4 * dt;
+    S.boltT -= dt;
+    if (S.boltT <= 0) {           // 闪电
+      S.boltT = 1.6 + Math.sin(S.t * 13.7);
+      const pts = []; let bx = boulder.position.x, by = 7.5;
+      for (let i = 0; i < 7; i++) {
+        pts.push(new THREE.Vector3(bx, by, S.bz + 1 + i * .5));
+        bx += Math.sin(S.t * 31 + i * 5) * 1.5; by -= 1.2;
+      }
+      bolt.geometry.setFromPoints(pts);
+      bolt.material.opacity = 1; flash.intensity = 80;
+    }
+    bolt.material.opacity *= Math.pow(.001, dt);
+    flash.intensity = Math.max(flash.intensity * Math.pow(.0005, dt), 5);  // 常亮微光, 感知巨石方位
+    flash.position.set(boulder.position.x, 6, S.bz + 2);
+    if (gap < 3.2) { over('⚡ 被雷电章鱼碾过了!'); setAnim('idle'); }
+  }
+
+  if (S.z >= FINISH) { over(`🏁 完赛! ${S.t.toFixed(2)} 秒`); setAnim('idle'); }
+
+  hud.textContent = `${M.name}   ⏱ ${S.t.toFixed(1)}s   ${Math.min(100, S.z/FINISH*100|0)}%`
+    + (S.boost > 0 ? '   🚀' : '')
+    + (M.boulder ? `\n巨石距离 ${Math.max(0, S.z - S.bz).toFixed(0)} m` : '');
+
+  // 动画状态
+  if (S.y > 0) setAnim('jump'); else setAnim('run');
+  actions.run.timeScale = S.boost > 0 ? 1.5 : 1.1;
+}
+
+function camFollow(snap) {
+  const camY = (S.map === 2 ? 4.8 : 4.3) + S.y * .3;
+  const target = new THREE.Vector3(S.x * .6, camY, S.z - 8.5);
+  if (S.map === 1 && boulder) {                       // 巨石逼近时镜头发抖
+    const gap = S.z - S.bz;
+    if (gap < 6) target.x += Math.sin(S.t * 47) * .1 * (6 - gap);
+  }
+  if (snap) camera.position.copy(target); else camera.position.lerp(target, .12);
+  camera.lookAt(S.x * .6, S.map === 2 ? .8 : 1.4, S.z + 7);
+  sun.position.set(S.x + 18, 40, S.z - 8);
+  sunTarget.position.set(S.x, 0, S.z + 10);
+}
+
+// ---------- 碰撞自检 (?map=N&test=1): 盒内必撞 / 盒旁空地必不撞 / 横杆上方必不撞 ----------
+function selfTest() {
+  const fails = []; let pass = 0;
+  const save = {x:S.x, y:S.y, z:S.z, slide:S.slide, boost:S.boost};
+  for (const o of obstacles) {
+    if (o.type !== 'solid') continue;
+    // 玩家站立高度 (.05~1.8) 可触及的最大盒 = 真正的阻挡网格 (跳过薄底座/高处树冠)
+    const reach = o.boxes.filter(b => Math.min(b.max.y, 1.8) - Math.max(b.min.y, .05) > .1);
+    if (!reach.length) { fails.push(`unreachable@z${o.z|0}`); continue; }
+    const b = reach.sort((a, c) => (c.max.x-c.min.x)*(c.max.z-c.min.z) - (a.max.x-a.min.x)*(a.max.z-a.min.z))[0];
+    S.slide = 0; S.y = 0;
+    // 1. 盒中心必撞
+    S.x = (b.min.x + b.max.x) / 2; S.z = (b.min.z + b.max.z) / 2;
+    if (Math.abs(S.x) < TRACK_W/2) (collide() ? pass++ : fails.push(
+      `miss@z${o.z|0}[n${o.boxes.length} y${b.min.y.toFixed(2)}~${b.max.y.toFixed(2)} x${b.min.x.toFixed(1)}~${b.max.x.toFixed(1)} z${b.min.z.toFixed(1)}~${b.max.z.toFixed(1)}]`));
+    if (o.boxes.length === 3) {
+      // 2. 横杆: 上方跳跃不撞 / 下方滑铲不撞
+      S.x = 0; S.z = o.z; S.y = 2.3;
+      (!collide() ? pass++ : fails.push(`overBeam@z${o.z|0}`));
+      S.y = 0; S.slide = 1;
+      (!collide() ? pass++ : fails.push(`underBeam@z${o.z|0}`));
+      S.slide = 0;
+    } else {
+      // 3. 盒左右 1m 空地不撞
+      for (const sx of [-1, 1]) {
+        S.x = (sx < 0 ? b.min.x : b.max.x) + sx * (PW + 1); S.z = (b.min.z + b.max.z) / 2;
+        if (Math.abs(S.x) < TRACK_W/2 - .6) (!collide() ? pass++ : fails.push(`phantom@z${o.z|0}x${S.x.toFixed(1)}`));
+      }
+    }
+  }
+  Object.assign(S, save);
+  document.title = fails.length ? 'TEST FAIL ' + fails.join(',') : `TEST PASS ${pass}`;
+}
+
+// ---------- 启动 ----------
+loadAssets().then(() => {
+  const q = new URLSearchParams(location.search);
+  if (q.get('map')) {                       // 截图/调试用: ?map=1&warp=6
+    start(+q.get('map'));
+    if (q.get('test')) selfTest();          // ?map=1&test=1 碰撞自检
+    const warp = +q.get('warp') || 0;
+    for (let i = 0; i < warp * 60 && S.state === 'run'; i++) { step(1/60); mixer.update(1/60); }
+    player.position.set(S.x, S.y, S.z);
+    camFollow(true);
+  } else menu();
+}).catch(err => {
+  console.error(err);
+  msg.innerHTML = `<div>素材加载失败</div><small>请在项目目录运行 <b>python3 -m http.server</b><br>然后访问 http://localhost:8000 (file:// 无法加载模型)</small>`;
+});
+loop();
+</script>
+</body>
+</html>
