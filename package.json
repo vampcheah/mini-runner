@@ -4,7 +4,8 @@
   "scripts": {
     "dev": "vite --port 8123",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "deploy": "vite build && wrangler deploy"
   },
   "devDependencies": {
     "vite": "^8.1.3"

@@ -2,14 +2,19 @@
 <html lang="zh">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
 <title>Mini Runner</title>
 <style>
   html,body{margin:0;height:100%;overflow:hidden;background:#000;font-family:system-ui,sans-serif}
   #hud{position:fixed;top:12px;left:12px;color:#fff;text-shadow:0 1px 3px rgba(0,0,0,.7);font-size:20px;user-select:none;white-space:pre}
   #msg{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:12px;
-       color:#fff;text-shadow:0 2px 6px rgba(0,0,0,.8);font-size:34px;pointer-events:none;text-align:center;
+       color:#fff;text-shadow:0 2px 6px rgba(0,0,0,.8);font-size:clamp(24px,6vw,34px);pointer-events:none;text-align:center;
        background:rgba(0,0,0,.35)}
-  #msg small{font-size:17px;line-height:1.8}
+  #msg small{font-size:clamp(13px,3.5vw,17px);line-height:1.8;padding:0 12px}
+  canvas{display:block;touch-action:none}
+  #msg button{pointer-events:auto;font-size:20px;padding:12px 30px;margin:0 10px;cursor:pointer;
+    border:2px solid #fff;border-radius:12px;background:rgba(255,255,255,.12);color:#fff;font-family:inherit}
+  #msg button:hover{background:rgba(255,255,255,.3)}
 </style>
 </head>
 <body>
@@ -30,6 +35,7 @@ const MAPS = {
 
 // ---------- 渲染器 ----------
 const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 renderer.setSize(innerWidth, innerHeight);
 renderer.shadowMap.enabled = true;
 document.body.appendChild(renderer.domElement);
@@ -234,16 +240,30 @@ function start(id) {
 }
 function over(text) {
   S.state = 'over';
-  msg.innerHTML = `<div>${text}</div><small>空格 重试 · M 返回选图</small>`;
+  msg.innerHTML = `<div>${text}</div>
+    <div><button data-act="retry">✔ 再来一局</button><button data-act="menu">返回选图</button></div>
+    <small>空格 重试 · M 返回选图</small>`;
   msg.style.display = 'flex';
 }
 function menu() {
   S.state = 'menu';
   msg.innerHTML = `<div>Mini Runner</div>
-    <small>按 <b>1</b> — ${MAPS[1].name}&emsp;|&emsp;按 <b>2</b> — ${MAPS[2].name}<br>
-    ←→ 移动 · 空格 跳跃(二段跳) · ↓ 滑铲</small>`;
+    <div><button data-map="1">${MAPS[1].name}</button><button data-map="2">${MAPS[2].name}</button></div>
+    <small>←→ 移动 · 空格 跳跃(二段跳) · ↓ 滑铲&emsp;(键盘 1 / 2 也可开始)<br>
+    手机: 按住左/右半屏移动 · 上滑跳跃 · 下滑铲</small>`;
   msg.style.display = 'flex';
 }
+msg.addEventListener('click', e => {
+  const d = e.target.dataset || {};
+  if (S.state === 'menu' && d.map) start(+d.map);
+  else if (S.state === 'over') {
+    if (d.act === 'retry') start(S.map);
+    if (d.act === 'menu') menu();
+  }
+});
+
+function doJump()  { if (S.jumps < 2 && S.slide <= 0) { S.vy = 8.5; S.jumps++; } }
+function doSlide() { if (S.y <= 0 && S.slide <= 0) S.slide = .6; }
 
 addEventListener('keydown', e => {
   keys[e.code] = true;
@@ -253,11 +273,35 @@ addEventListener('keydown', e => {
     if (e.code === 'Space') start(S.map);
     if (e.code === 'KeyM') menu();
   } else if (S.state === 'run') {
-    if (e.code === 'Space' && S.jumps < 2 && S.slide <= 0) { S.vy = 8.5; S.jumps++; }
-    if (e.code === 'ArrowDown' && S.y <= 0 && S.slide <= 0) S.slide = .6;
+    if (e.code === 'Space') doJump();
+    if (e.code === 'ArrowDown') doSlide();
   }
 });
 addEventListener('keyup', e => keys[e.code] = false);
+
+// 触控: 按住左/右半屏移动, 上滑跳 (连续上滑=二段跳), 下滑铲
+let tc = null;
+const cv = renderer.domElement;
+cv.addEventListener('touchstart', e => {
+  e.preventDefault();
+  if (S.state !== 'run') return;
+  const t = e.changedTouches[0];
+  tc = {y0: t.clientY};
+  keys.ArrowLeft = t.clientX < innerWidth / 2;
+  keys.ArrowRight = !keys.ArrowLeft;
+}, {passive:false});
+cv.addEventListener('touchmove', e => {
+  e.preventDefault();
+  if (!tc || S.state !== 'run') return;
+  const t = e.changedTouches[0], dy = t.clientY - tc.y0;
+  if (dy < -40)     { doJump();  tc.y0 = t.clientY; }
+  else if (dy > 40) { doSlide(); tc.y0 = t.clientY; }
+  keys.ArrowLeft = t.clientX < innerWidth / 2;
+  keys.ArrowRight = !keys.ArrowLeft;
+}, {passive:false});
+const touchEnd = () => { tc = null; keys.ArrowLeft = keys.ArrowRight = false; };
+cv.addEventListener('touchend', touchEnd);
+cv.addEventListener('touchcancel', touchEnd);
 
 // ---------- 碰撞 ----------
 const PW = .35;   // 玩家半宽
